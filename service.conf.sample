@@ -23,6 +23,17 @@ file-group: ^staff$
 # SSH private key for this job. Keep it mode 0600; no passphrase (runs unattended).
 key: /usr/local/etc/net-sftp-forwarder/keys/example_ed25519
 
+# What kind of key that is:
+#   key-type: ed25519 | ec | rsa          (ec is ssh-keygen's 'ecdsa')
+#   key-bits: ec 384 or 521; rsa 4096 or more; omitted for ed25519 (always 256)
+# An EC key is never accepted below 384 bits, nor an RSA key below 4096.
+# These two lines are documentation that gets checked, not a generation
+# setting: the forwarder reads the real type and size of the key on disk and
+# warns — in syslog and in the cron mail — when they are missing or disagree
+# with it. 'sudo make regen-key' generates a new key of the type and size you
+# pick, for a job you pick, and rewrites these lines to match.
+key-type: ed25519
+
 # Optional: SSH port (default 22).
 # port: 22
 

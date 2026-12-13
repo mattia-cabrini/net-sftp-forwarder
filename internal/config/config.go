@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 
+	"net-sftp-forwarder/internal/keyspec"
 	"net-sftp-forwarder/internal/match"
 )
 
@@ -28,6 +29,7 @@ type Job struct {
 	Port       int            // SSH port; 22 unless port: overrides it
 	RemoteDir  string         // absolute directory on the remote host
 	KeyPath    string         // absolute path of the SSH private key
+	KeySpec    keyspec.Spec   // key type and size the job states; zero = states neither
 	KnownHosts string         // known_hosts file used for host-key verification
 	UserRe     *regexp.Regexp // owner-user gate; nil = no constraint
 	GroupRe    *regexp.Regexp // owner-group gate; nil = no constraint
@@ -42,6 +44,8 @@ var recognised = map[string]bool{
 	"file-user":   true,
 	"file-group":  true,
 	"key":         true,
+	"key-type":    true,
+	"key-bits":    true,
 	"known-hosts": true,
 	"port":        true,
 }
@@ -122,6 +126,13 @@ func validate(vals map[string]string, defaultKnownHosts string) (*Job, error) {
 	}
 
 	var err error
+	// What the job says its key is. Stating nothing is allowed — the
+	// forwarder then warns once it has read the key — but stating something
+	// the policy forbids, such as an EC key below 384 bits, is not: that is
+	// an administrator asking for a key this tool will not use.
+	if job.KeySpec, err = keyspec.Parse(vals["key-type"], vals["key-bits"]); err != nil {
+		return nil, err
+	}
 	if job.UserRe, err = match.Compile(vals["file-user"]); err != nil {
 		return nil, fmt.Errorf("'file-user': %v", err)
 	}

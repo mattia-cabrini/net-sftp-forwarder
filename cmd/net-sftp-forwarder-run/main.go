@@ -26,6 +26,7 @@ import (
 
 	"net-sftp-forwarder/internal/config"
 	"net-sftp-forwarder/internal/hostkey"
+	"net-sftp-forwarder/internal/keyspec"
 	"net-sftp-forwarder/internal/match"
 	"net-sftp-forwarder/internal/transfer"
 )
@@ -47,6 +48,10 @@ func run() int {
 
 	log := newSink(tag)
 	defer log.Close()
+	// Deferred after Close is registered, so it runs before it: the recap is
+	// the last thing written, at the bottom of the mail cron makes of this
+	// run's output.
+	defer log.Flush()
 
 	policy, ok := hostkey.ParsePolicy(strict)
 	if !ok {
@@ -145,6 +150,16 @@ func runJob(log *sink, confPath, defaultKnownHosts string, policy hostkey.Policy
 			if err != nil {
 				log.Errf("config error: %s: %v", name, err)
 				return
+			}
+			// The key on disk, not the configuration, is what actually
+			// authenticates: size it here and say so when the two disagree or
+			// when it is weaker than the policy allows. This never stops a
+			// transfer — a job that is moving files keeps moving them while
+			// its configuration is corrected.
+			if actual, err := keyspec.Of(signer.PublicKey()); err != nil {
+				log.Warningf("config warning: %s: key %s: %v", name, job.KeyPath, err)
+			} else if advice := keyspec.Advise(job.KeySpec, actual); advice != "" {
+				log.Advisef("key warning: %s: key %s is %s: %s", name, job.KeyPath, actual, advice)
 			}
 			checker, err := hostkey.New(job.KnownHosts, policy)
 			if err != nil {

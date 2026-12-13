@@ -35,6 +35,7 @@ sudo make install   # builds the forwarder, installs it and the cron entry
 It is safe to re-run: it updates everything in place.
 
 ```
+sudo make regen-key   # replaces a job's SSH key; asks which one (see "Keys")
 sudo make uninstall   # removes the binary and the cron entry; keeps your configs
 ```
 
@@ -44,10 +45,12 @@ sudo make uninstall   # removes the binary and the cron entry; keeps your config
   runtime — the installed binary is self-contained.
 - A POSIX `/bin/sh` for the install scripts (works with `dash` on Linux and
   the base `sh` on BSD).
-- The OpenSSH client tools only where noted: `ssh-keygen` and `sftp` for
-  `make config`'s optional key-generation and connection-test steps, and
-  `ssh-keyscan` for seeding host keys (see "Host keys" below) — the
-  forwarder itself never runs any of them.
+- The OpenSSH client tools only where noted: `ssh-keygen` for `make config`'s
+  optional key-generation step and for `make regen-key`, `sftp` for `make
+  config`'s optional connection test, and `ssh-keyscan` for seeding host keys
+  (see "Host keys" below) — the forwarder itself never runs any of them.
+- `awk` for `make regen-key`, which reads and rewrites a job's configuration
+  (any POSIX awk; nothing GNU-specific).
 - Nothing on the remote host beyond a running `sshd` with the SFTP subsystem
   (the default).
 
@@ -73,15 +76,20 @@ sudo cp /usr/local/etc/net-sftp-forwarder/conf.d/service.conf.sample \
 sudo $EDITOR /usr/local/etc/net-sftp-forwarder/conf.d/myjob.conf
 ```
 
-A configuration has five fields (a `#` starts a comment to end of line):
+A configuration has five fields, plus two that describe the key (a `#` starts
+a comment to end of line):
 
 ```
 source:      /var/spool/example/out                     # dir whose files are sent
 dst:         user@remote.example.org:/var/spool/in      # [user@]host:/remote/dir
 file-user:   ^(app|deploy)$                             # owner user must match (regexp)
 file-group:  ^staff$                                    # owner group must match (regexp)
-key:         /usr/local/etc/net-sftp-forwarder/keys/example_ed25519     # SSH private key, mode 0600
+key:         /usr/local/etc/net-sftp-forwarder/keys/example_ecdsa       # SSH private key, mode 0600
+key-type:    ec                                         # ed25519 | ec | rsa
+key-bits:    384                                        # ec: 384 or 521; rsa: >= 4096
 ```
+
+(`key-bits:` is left out for `ed25519`, which has only one size.)
 
 - **source** — the directory to scan (top level only; regular files only).
 - **dst** — the remote target, split on the first colon into an SSH destination
@@ -99,9 +107,71 @@ key:         /usr/local/etc/net-sftp-forwarder/keys/example_ed25519     # SSH pr
 - **key** — the SSH private key for this job. Keep it mode `0600`; the
   forwarder refuses keys with wider permissions, and passphrase-protected
   keys are unsupported (it runs unattended).
+- **key-type** / **key-bits** — what kind of key that is: `ed25519`, `ec`
+  (ssh-keygen's `ecdsa`) or `rsa`, and its size in bits. See "Keys" below.
 
 Optionally, a job may set `known-hosts:` to use a different `known_hosts` file
 than the global one, and `port:` for a non-standard SSH port (default 22).
+
+### Keys
+
+A job states the kind of key it uses, and the tool holds one floor for it:
+
+| `key-type` | `key-bits`               | notes                                 |
+| ---------- | ------------------------ | ------------------------------------- |
+| `ed25519`  | omitted (always 256)     | the default; fastest, fixed size      |
+| `ec`       | `384` or `521`           | **never below 384**; ssh-keygen ecdsa |
+| `rsa`      | `4096` … `16384`         | **never below 4096**                  |
+
+A configuration that asks for less — `key-type: ec` with `key-bits: 256`, say —
+is rejected outright and its job is skipped, with the reason in syslog. The
+type is matched case-insensitively, so `EC` and `ec` are the same key. Stating
+only `key-type:` fills `key-bits:` in with the floor for that type (384 for
+`ec`, 4096 for `rsa`).
+
+Both lines are documentation that gets checked, not a generation setting.
+Whenever the forwarder opens a connection it sizes the key it actually loaded —
+an RSA key by its modulus, an EC key by its curve — and warns when that key is
+weaker than the floor, or when the configuration says nothing about it, or when
+the two disagree. The warning goes to syslog and, because it is a standing
+complaint rather than a per-file outcome, it is also recapped at the bottom of
+the mail cron sends for that run. It never stops a transfer: a job that is
+moving files keeps moving them while its configuration is corrected. A job
+that is idle says nothing, as always.
+
+To replace a key with a fresh one of the type and size you want:
+
+```
+sudo make regen-key
+```
+
+It lists the jobs and asks which one to do:
+
+```
+Jobs in /usr/local/etc/net-sftp-forwarder/conf.d:
+  1. invoices
+  2. telemetry
+
+Which job? (1-2, or 0 for all):
+```
+
+Answering `0` rotates every job, each with its own prompts and its own
+confirmation, and carries on past any you skip. `JOB=myjob` names one outright
+and skips the menu, for an unattended rotation.
+
+For each job it reads the configuration, offers that job's current key type and
+size as the defaults, warns what is about to happen, and only then writes the
+new pair — then rewrites `key-type:`/`key-bits:` in the job's `*.conf` to match
+and prints the new public key, with a hardened `authorized_keys` line, for you
+to install on the destination account. After rotating several jobs it repeats
+all of those lines in one block at the end, each under a `# <job> -> <dst>`
+header that is itself a valid `authorized_keys` comment. The printout goes to
+standard output while the prompts go to the terminal, so
+`sudo make regen-key > newkeys.txt` collects the keys and still lets you answer
+the questions. **The old private key is replaced, not archived**: between the
+replacement and the moment you install the new public key on the destination,
+that job fails to authenticate and its files wait in the source directory.
+`FORCE=yes` answers the confirmation in advance, for an unattended rotation.
 
 ### Host keys
 
@@ -141,7 +211,9 @@ Outcomes are written to syslog under the tag `net-sftp-forwarder` (on BSD, `/var
 a `forwarded:` line naming the file, destination, and matched owner, a
 `failed:` line carrying the underlying error, or a `config error:` line for a
 job that had to be skipped; ignored oddities such as an unknown key get a
-`config warning:` line. Idle minutes are silent.
+`config warning:` line, and a key that disagrees with its `key-type:` /
+`key-bits:` gets a `key warning:` line (see "Keys"), which is also recapped on
+standard error so cron mails it. Idle minutes are silent.
 
 Producers that write into a `source` directory should deposit atomically (write
 elsewhere, then rename into place), so the forwarder never picks up a

@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"net-sftp-forwarder/internal/keyspec"
 )
 
 // write puts content into a fresh temp directory as job.conf and returns
@@ -120,6 +122,10 @@ func TestLoadErrors(t *testing.T) {
 		{"port not a number", "source: /s\ndst: h:/d\nkey: /k\nport: ssh\n", "port"},
 		{"bad pattern", "source: /s\ndst: h:/d\nkey: /k\nfile-user: (\n", "file-user"},
 		{"relative known-hosts", "source: /s\ndst: h:/d\nkey: /k\nknown-hosts: kh\n", "known-hosts"},
+		{"ec below the floor", "source: /s\ndst: h:/d\nkey: /k\nkey-type: ec\nkey-bits: 256\n", "never below 384"},
+		{"rsa below the floor", "source: /s\ndst: h:/d\nkey: /k\nkey-type: rsa\nkey-bits: 2048\n", "never below 4096"},
+		{"unknown key type", "source: /s\ndst: h:/d\nkey: /k\nkey-type: dsa\n", "'key-type' must be"},
+		{"bits without a type", "source: /s\ndst: h:/d\nkey: /k\nkey-bits: 4096\n", "needs a 'key-type'"},
 	}
 	for _, c := range cases {
 		_, _, err := Load(write(t, c.conf), "/kh")
@@ -129,6 +135,32 @@ func TestLoadErrors(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: error %q does not mention %q", c.name, err, c.want)
+		}
+	}
+}
+
+// TestKeySpec covers what a job may state about its key: nothing at all, a
+// type whose size the policy fills in, or both. The forwarder compares the
+// result with the key it finds on disk.
+func TestKeySpec(t *testing.T) {
+	cases := []struct {
+		name, conf string
+		want       keyspec.Spec
+	}{
+		{"unstated", "", keyspec.Spec{}},
+		{"type only", "key-type: rsa\n", keyspec.Spec{Type: keyspec.RSA, Bits: 4096}},
+		{"type and bits", "key-type: ec\nkey-bits: 521\n", keyspec.Spec{Type: keyspec.EC, Bits: 521}},
+		{"upper case type", "key-type: EC\n", keyspec.Spec{Type: keyspec.EC, Bits: 384}},
+		{"ed25519", "key-type: ed25519\n", keyspec.Spec{Type: keyspec.Ed25519, Bits: 256}},
+	}
+	for _, c := range cases {
+		job, _, err := Load(write(t, "source: /s\ndst: h:/d\nkey: /k\n"+c.conf), "/kh")
+		if err != nil {
+			t.Errorf("%s: Load: %v", c.name, err)
+			continue
+		}
+		if job.KeySpec != c.want {
+			t.Errorf("%s: KeySpec = %v, want %v", c.name, job.KeySpec, c.want)
 		}
 	}
 }

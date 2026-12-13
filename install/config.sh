@@ -5,41 +5,24 @@
 # Interactive creation of one net-sftp-forwarder service configuration
 # (`sudo make config`). Assembles the fields, then offers two independent
 # and entirely optional steps: generating the SSH key and testing the
-# connection. This is the only part of the tool that runs the OpenSSH
-# client programs (ssh-keygen, sftp), and only in those optional steps —
-# the forwarder itself never needs them. The same result is always
-# reachable by copying service.conf.sample by hand.
+# connection. Together with regen-key.sh this is the only part of the tool
+# that runs the OpenSSH client programs (ssh-keygen, sftp), and only in
+# those optional steps — the forwarder itself never needs them. The same
+# result is always reachable by copying service.conf.sample by hand.
 
 set -eu
 
 NET_SFTP_FORWARDER_CONFDIR=${NET_SFTP_FORWARDER_CONFDIR:-/usr/local/etc/net-sftp-forwarder/conf.d}
 NET_SFTP_FORWARDER_KNOWN_HOSTS=${NET_SFTP_FORWARDER_KNOWN_HOSTS:-/usr/local/etc/net-sftp-forwarder/known_hosts}
 
+# ask, confirm, and the key type/size policy and generation; shared with
+# regen-key.sh.
+. "$(dirname "$0")/keylib.sh"
+
 if [ "$(id -u)" -ne 0 ]; then
 	echo 'config.sh: must be run as root (try: sudo make config)' >&2
 	exit 1
 fi
-
-# ask PROMPT DEFAULT -> the reply, or DEFAULT when the reply is empty.
-# Prompts on /dev/tty so it works even when stdin is not a terminal.
-ask() {
-	local reply
-	if [ -n "$2" ]; then
-		printf '%s [%s]: ' "$1" "$2" >/dev/tty
-	else
-		printf '%s: ' "$1" >/dev/tty
-	fi
-	IFS= read -r reply </dev/tty || reply=''
-	printf '%s' "${reply:-$2}"
-}
-
-# confirm PROMPT -> true only when the user answers yes.
-confirm() {
-	case $(ask "$1" '') in
-	[Yy]*) return 0 ;;
-	*) return 1 ;;
-	esac
-}
 
 # --- 1. Name the job ---------------------------------------------------------
 
@@ -78,7 +61,12 @@ while [ -z "$dst" ]; do
 done
 fuser=$(ask 'Owner-user pattern (empty = no constraint)' '')
 fgroup=$(ask 'Owner-group pattern (empty = no constraint)' '')
-key=$(ask 'SSH private key' "/usr/local/etc/net-sftp-forwarder/keys/${name}_ed25519")
+# The kind of key is asked before its path, so the suggested filename can
+# carry the algorithm the way ssh-keygen names it. The answer is recorded in
+# the configuration whether or not the key is generated here: the forwarder
+# sizes the key it actually loads and warns when the two disagree.
+key_ask ed25519 ''
+key=$(ask 'SSH private key' "/usr/local/etc/net-sftp-forwarder/keys/${name}_$(key_algo "$KEY_TYPE")")
 port=$(ask 'SSH port (empty = 22)' '')
 known=$(ask 'Per-job known_hosts (empty = use the global one)' '')
 
@@ -86,31 +74,12 @@ known=$(ask 'Per-job known_hosts (empty = use the global one)' '')
 
 if confirm 'Create the SSH key now? [y/N]'; then
 	if [ -f "$key" ]; then
-		echo "Key $key already exists; skipping generation."
+		echo "Key $key already exists; keeping it."
+		echo "To replace it with a $KEY_TYPE key of $KEY_BITS bits: sudo make regen-key JOB=$name"
 	else
-		install -d -m 0700 "$(dirname "$key")"
-		# Empty passphrase: the key is used unattended from cron.
-		ssh-keygen -t ed25519 -N '' -C "net-sftp-forwarder $name@$(hostname)" -f "$key"
-		chmod 0600 "$key"
+		key_generate "$KEY_TYPE" "$KEY_BITS" "$key" "net-sftp-forwarder $name@$(hostname)"
 	fi
-	# An existing key may have lost its .pub; it can be rederived from the
-	# private half so the printout below still works.
-	if [ ! -f "$key.pub" ]; then
-		ssh-keygen -y -f "$key" >"$key.pub" || rm -f "$key.pub"
-	fi
-	if [ -f "$key.pub" ]; then
-		echo ''
-		echo 'Public key:'
-		cat "$key.pub"
-		echo ''
-		echo 'Hardened line for the destination account ~/.ssh/authorized_keys'
-		echo '(a from="<source-address>" prefix tightens it further):'
-		printf 'restrict %s\n' "$(cat "$key.pub")"
-		echo ''
-	else
-		echo "Warning: $key.pub is missing and could not be derived;" >&2
-		echo "print it later with: ssh-keygen -y -f $key" >&2
-	fi
+	key_print_public "$key"
 fi
 
 # --- 4. Optionally test the connection ---------------------------------------
@@ -168,6 +137,7 @@ tmp="$NET_SFTP_FORWARDER_CONFDIR/.$name.conf.tmp"
 	printf 'file-user: %s\n' "$fuser"
 	printf 'file-group: %s\n' "$fgroup"
 	printf 'key: %s\n' "$key"
+	key_conf_lines "$KEY_TYPE" "$KEY_BITS"
 	if [ -n "$port" ]; then
 		printf 'port: %s\n' "$port"
 	fi

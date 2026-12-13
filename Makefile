@@ -28,6 +28,15 @@ check:
 config:
 	sh install/config.sh
 
+# regen-key replaces a job's SSH key with a freshly generated one of the type
+# and size you choose, and records that choice in the job's *.conf. On its own
+# it lists the jobs and asks which one (0 = all of them); JOB=myjob names one
+# outright. The old key is not archived and the job cannot authenticate until
+# the new public key is installed on the destination, so the script warns and
+# asks first — pass FORCE=yes to answer that question in advance.
+regen-key:
+	sh install/regen-key.sh "$(JOB)"
+
 # install compiles like build but deliberately skips the gofmt gate:
 # it runs under sudo, where gofmt may not be on root's PATH.
 install:
@@ -41,4 +50,4 @@ uninstall:
 clean:
 	rm -rf build
 
-.PHONY: all build check config install uninstall clean
+.PHONY: all build check config regen-key install uninstall clean
